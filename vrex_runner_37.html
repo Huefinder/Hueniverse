@@ -1,0 +1,971 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>V-Rex Runner</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { background:#12121f; display:flex; flex-direction:column; align-items:center; justify-content:center; min-height:100vh; font-family:monospace; color:#5bdb7a; user-select:none; -webkit-user-select:none; }
+canvas { display:block; max-width:100%; }
+#hud { margin-top:.6rem; display:flex; gap:2rem; font-size:11px; letter-spacing:.1em; text-transform:uppercase; align-items:center; flex-wrap:wrap; justify-content:center; }
+#gems { display:flex; gap:1.2rem; font-size:13px; align-items:center; }
+.gc { display:flex; align-items:center; gap:6px; }
+#msg { margin-top:.4rem; font-size:13px; letter-spacing:.1em; text-transform:uppercase; color:#ffaa44; min-height:1.2em; text-align:center; }
+#sub { margin-top:.2rem; font-size:10px; color:#2e6e40; letter-spacing:.08em; text-transform:uppercase; }
+
+/* Touch controls */
+#touchControls {
+  display:flex; flex-direction:column; gap:8px; align-items:center;
+  margin-top:14px; padding-bottom:10px;
+}
+#tcRow1 { display:flex; gap:8px; }
+#tcRow2 { display:flex; }
+.tBtn {
+  width:64px; height:64px;
+  border: 1.5px solid #018281;
+  border-radius: 8px;
+  background: transparent;
+  display:flex; align-items:center; justify-content:center;
+  cursor:pointer; -webkit-tap-highlight-color:transparent;
+  color:#018281; font-family:monospace; font-size:11px;
+  letter-spacing:.08em; text-transform:uppercase;
+  touch-action: none;
+}
+.tBtn:active, .tBtn.pressed { background: rgba(1,130,129,0.18); }
+.tBtn svg { pointer-events:none; }
+.tBtn-boost { width:80px; }
+#jumpBtn { width:216px; } /* 64+8+80+8+64 = 224 minus border rounding ≈ 216 */
+</style>
+</head>
+<body>
+<canvas id="c" width="900" height="580"></canvas>
+<div id="hud">
+  <span>SPEED <span id="speedLbl">0.0</span>x</span>
+  <span>DIST <span id="distLbl">0</span>m</span>
+</div>
+<div id="msg"></div>
+<div id="sub">← → MOVE LANES · SPACE JUMP · ↑ HOLD = BOOST · P PAUSE · R RESTART</div>
+
+<!-- Touch controls -->
+<div id="touchControls">
+  <div id="tcRow1">
+    <button class="tBtn" id="btnLeft">
+      <svg width="28" height="28" viewBox="0 0 28 28" fill="none"><polyline points="18,6 10,14 18,22" stroke="#018281" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button class="tBtn tBtn-boost" id="btnBoost">
+      <svg width="28" height="28" viewBox="0 0 28 28" fill="none"><polyline points="6,18 14,10 22,18" stroke="#018281" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button class="tBtn" id="btnRight">
+      <svg width="28" height="28" viewBox="0 0 28 28" fill="none"><polyline points="10,6 18,14 10,22" stroke="#018281" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+  </div>
+  <div id="tcRow2">
+    <button class="tBtn" id="jumpBtn">JUMP</button>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const W = 900, H = 580;
+
+// ── Isometric ─────────────────────────────────────────────────
+// Scroll axis = COL (col increases = FWD = up-right on screen)
+// Lane axis   = ROW (row increases = LFT = down-left on screen)
+// Previous version: objects spawned at high col, player at col=12, road rolled col- (BCK = down-left)
+// THIS version: flip — player at LOW col (BCK/near end), objects spawn at HIGH col (FWD/far end)
+//               Road still rolls along col axis, but player now faces FWD (top-right)
+const TW = 80, TH = Math.round(TW * Math.sin(15 * Math.PI / 180));
+const OX = W / 2 - 220, OY = 80; // shifted left
+
+function toIso(col, row) {
+  return { x: OX + (col - row) * TW/2, y: OY + (col + row) * TH/2 };
+}
+
+const LANES        = 9;
+const VCOLS        = 20;  // tiles ahead (FWD)
+const VBACK        = 10;  // tiles behind player (BCK trail)
+const PLAYER_COL   = 6;
+const FADE         = 2;
+const PLAYER_START_LANE = 4;
+
+// ── Constants ─────────────────────────────────────────────────
+const BASE_SPEED = 2.76, MAX_SPEED = 10.0, ACCEL = 0.08, MOVE_COOL = 160;
+const OB = { BLOCK:'block', JUMP:'jump', MOVER:'mover', EMAIL:'email', TV:'tv', GAME:'game' };
+const GEMS_DEF = [
+  { id:'R', color:'#ff4444', dark:'#880000' },
+  { id:'G', color:'#44ff88', dark:'#006633' },
+  { id:'B', color:'#4488ff', dark:'#002288' },
+];
+const FRAME_W=256,FRAME_H=256,DRAW=100,Y_OFFSET=22,TOTAL_FRAMES=21;
+const JUMP_SEQ=[6,7,8,7,6], JUMP_DUR=[144,144,288,144,144];
+// Frames 9-12 = RedBull pickup, frames 13-17 = Coffee pickup, frames 18-21 = Beer pickup
+const PICKUP_SEQ=[13,14,15,16,17], PICKUP_FPS=8;
+const FR = { lft:3, rgt:2, fwd:4 };
+
+const sheet = new Image();
+sheet.crossOrigin = 'anonymous';
+sheet.src = 'https://res.cloudinary.com/dkxyfy1te/image/upload/q_auto/f_auto/v1776611628/Avatar_SpriteSheet21f_ocgsqc.png';
+
+const obstacleSheet = new Image();
+obstacleSheet.crossOrigin = 'anonymous';
+obstacleSheet.src = 'https://res.cloudinary.com/dkxyfy1te/image/upload/q_auto/f_auto/v1776253967/Obstacle_Sprite9f_sre8sp.png';
+const OB_FRAMES = 9;
+
+const emailSheet = new Image();
+emailSheet.crossOrigin = 'anonymous';
+emailSheet.src = 'https://res.cloudinary.com/dkxyfy1te/image/upload/q_auto/f_auto/v1776851208/EmailSprite9f_plpcy9.png';
+const EMAIL_FRAMES = 9, EMAIL_FPS = 6;
+
+const tvSheet = new Image();
+tvSheet.crossOrigin = 'anonymous';
+tvSheet.src = 'https://res.cloudinary.com/dkxyfy1te/image/upload/q_auto/f_auto/v1777069495/TVSprite9f_zx3zui.png';
+const TV_FRAMES = 9, TV_FPS = 6;
+
+const gameSheet = new Image();
+gameSheet.crossOrigin = 'anonymous';
+gameSheet.src = 'https://res.cloudinary.com/dkxyfy1te/image/upload/q_auto/f_auto/v1777150880/GameSprite9f_vutoh5.png';
+const GAME_FRAMES = 9, GAME_FPS = 6;
+
+const fireSheet = new Image();
+fireSheet.crossOrigin = 'anonymous';
+fireSheet.src = 'https://res.cloudinary.com/dkxyfy1te/image/upload/q_auto/f_auto/v1777212326/FireSprite9f_bwvjai.png';
+const FIRE_FRAMES = 9, FIRE_FPS = 12; // fire looks better faster
+
+const errorSheet = new Image();
+errorSheet.crossOrigin = 'anonymous';
+errorSheet.src = 'https://res.cloudinary.com/dkxyfy1te/image/upload/q_auto/f_auto/v1776851208/ErrorSprite9f_sp2g8k.png';
+const ERROR_FRAMES = 9, ERROR_FPS = 6;
+
+const deathSheet = new Image();
+deathSheet.crossOrigin = 'anonymous';
+deathSheet.src = 'https://res.cloudinary.com/dkxyfy1te/image/upload/q_auto/f_auto/v1776783870/Avatar_Sprite_death8f_wdgarn.png';
+const DEATH_FRAMES=8, DEATH_FPS=8;
+const floorTile = new Image();
+floorTile.crossOrigin = 'anonymous';
+floorTile.src = 'https://res.cloudinary.com/dkxyfy1te/image/upload/q_auto/f_auto/v1776252219/FloorTile9x9_2_njiibw.png';
+
+const floorOffX = -4, floorOffY = -4, floorDrawW = 740;
+
+const OB_Y_OFFSET = 12, OB_SIZE = 0.9;
+
+// Gem sprites — R=beer (static), G=coffee (animated), B=redbull (animated)
+const GEM_Y_OFFSET = 18;
+const gemImgs = {};
+const beerSheet   = Object.assign(new Image(), { crossOrigin:'anonymous', src:'https://res.cloudinary.com/dkxyfy1te/image/upload/v1776160471/Beer_Sprite11f_qfkelu.png' });
+const BEER_FRAMES = 11, BEER_FPS = 4;
+const coffeeSheet = Object.assign(new Image(), { crossOrigin:'anonymous', src:'https://res.cloudinary.com/dkxyfy1te/image/upload/v1776153357/Coffee_Sprite8f_ijrrxg.png' });
+const redbullSheet = Object.assign(new Image(), { crossOrigin:'anonymous', src:'https://res.cloudinary.com/dkxyfy1te/image/upload/v1776149148/Redbull_Sprite8f_ujuxdc.png' });
+const COFFEE_FRAMES = 8, COFFEE_FPS = 4;
+const REDBULL_FRAMES = 8, REDBULL_FPS = 4;
+
+// Set gem icon images
+// Gem icon images (used for canvas draw)
+const gemIconR = Object.assign(new Image(), { crossOrigin:'anonymous', src:'https://res.cloudinary.com/dkxyfy1te/image/upload/q_auto/f_auto/v1776783025/Beer_Sprite0009_dx8f2b.png' });
+const gemIconG = Object.assign(new Image(), { crossOrigin:'anonymous', src:'https://res.cloudinary.com/dkxyfy1te/image/upload/q_auto/f_auto/v1776783025/Coffee_Sprite0001_g9xxke.png' });
+const gemIconB = Object.assign(new Image(), { crossOrigin:'anonymous', src:'https://res.cloudinary.com/dkxyfy1te/image/upload/q_auto/f_auto/v1776783025/ReBull_Sprite0001_j0d9b0.png' });
+const gemIcons = { R:gemIconR, G:gemIconG, B:gemIconB };
+let worldCol, speed, dist, gameState, boostHeld;
+let lane, laneAnim, moveCool;
+let idleFrame, lastIdleT, spriteFrame;
+let pickingUp, pickupStep, pickupT, pickupGemId;
+let dying, deathStep, deathT, deathStartT;
+let jumping, jumpStep, jumpT, jumpLiftY;
+let dashing, dashT;
+let objects, gems, lastSpawnCol, spawnCool, gemFlash;
+
+function init() {
+  worldCol  = 0; speed = 0; dist = 0; gameState = 'start'; boostHeld = 0;
+  lane      = PLAYER_START_LANE; laneAnim = lane; moveCool = 0;
+  idleFrame = 0; lastIdleT = 0; spriteFrame = 0;
+  pickingUp = false; pickupStep = 0; pickupT = 0; pickupGemId = null;
+  dying = false; deathStep = 0; deathT = 0; deathStartT = 0;
+  jumping   = false; jumpStep = 0; jumpT = 0; jumpLiftY = 0;
+  dashing   = false; dashT = 0;
+  objects   = []; gems = {R:0,G:0,B:0}; gemFlash = null;
+  lastSpawnCol = PLAYER_COL - 2;
+  spawnCool = 0;
+
+  // Pre-populate the full visible road from col PLAYER_COL+2 to PLAYER_COL+VCOLS
+  for (let col = PLAYER_COL + 2; col <= PLAYER_COL + VCOLS - FADE; col++) {
+    const roll = Math.random();
+    if (roll < 0.35) {
+      const row  = Math.floor(Math.random() * LANES);
+      const type = Math.random()<0.35 ? OB.JUMP : Math.random()<0.5 ? OB.MOVER : (Math.random()<0.33 ? OB.EMAIL : Math.random()<0.5 ? OB.TV : OB.GAME);
+      objects.push({ col, row, type, phase: Math.random()*Math.PI*2, dead:false, spawnT:performance.now() });
+    } else if (roll < 0.65) {
+      const row = Math.floor(Math.random() * LANES);
+      const gem = GEMS_DEF[Math.floor(Math.random()*3)];
+      objects.push({ col, row, type:'gem', gemId:gem.id, dead:false, animOffset:Math.random()*1000 });
+    }
+  }
+  lastSpawnCol = PLAYER_COL + VCOLS - FADE; // resume normal spawning from here
+  setMsg('PRESS ANY KEY TO START');
+  updateHUD();
+}
+
+function setMsg(t) { document.getElementById('msg').textContent = t; }
+function updateHUD() {
+  document.getElementById('speedLbl').textContent = speed.toFixed(1);
+  document.getElementById('distLbl').textContent  = Math.floor(dist);
+}
+
+// ── Input ─────────────────────────────────────────────────────
+const keys = {};
+window.addEventListener('keydown', e => {
+  if (['ArrowLeft','ArrowRight','ArrowUp',' '].includes(e.key)) e.preventDefault();
+  if (e.key==='p'||e.key==='P') {
+    if (gameState==='playing') { gameState='paused'; setMsg('⏸ PAUSED — P TO RESUME'); }
+    else if (gameState==='paused') { gameState='playing'; setMsg(''); }
+    return;
+  }
+  if (gameState==='paused') return;
+  if (gameState !== 'playing') { init(); gameState='playing'; setMsg(''); return; }
+  if (e.key==='r'||e.key==='R') { init(); return; }
+  if (!keys[e.key]) {
+    if (e.key==='ArrowLeft')  tryLane(+1);
+    if (e.key==='ArrowRight') tryLane(-1);
+    if (e.key===' ')          tryJump();
+  }
+  keys[e.key] = true;
+});
+window.addEventListener('keyup', e => { keys[e.key] = false; });
+
+function tryLane(dl) {
+  if (moveCool>0) return;
+  const nl = lane+dl;
+  if (nl<0||nl>=LANES) return;
+  lane=nl; moveCool=MOVE_COOL;
+  spriteFrame = dl>0 ? FR.lft : FR.rgt;
+}
+function tryJump() {
+  if (jumping) return;
+  jumping=true; jumpStep=0; jumpT=performance.now(); jumpLiftY=0;
+}
+// Speed boost: held ArrowUp = 1.6x current speed, released = back to normal
+const BOOST_MAX_MULT = 2.5;   // max speed multiplier after full hold
+const BOOST_RAMP_MS  = 2000;  // time to reach max boost (ms)
+
+// ── Spawn ─────────────────────────────────────────────────────
+// Objects appear at FWD end = worldCol + PLAYER_COL + (VCOLS - FADE)
+// As worldCol grows, player's world col grows, so spawn col also grows → objects always at far end
+function spawn() {
+  const spawnAt = Math.floor(worldCol) + PLAYER_COL + VCOLS - FADE;
+  if (spawnAt <= lastSpawnCol) return;
+  if (spawnCool > 0) { spawnCool--; return; }
+  lastSpawnCol = spawnAt;
+
+  const diff = Math.min(1,(speed-BASE_SPEED)/(MAX_SPEED-BASE_SPEED));
+  const roll = Math.random();
+
+  if (roll < 0.35 + diff*0.15) {
+    const row  = Math.floor(Math.random()*LANES);
+    const type = Math.random()<0.35 ? OB.JUMP : Math.random()<0.5 ? OB.MOVER : (Math.random()<0.33 ? OB.EMAIL : Math.random()<0.5 ? OB.TV : OB.GAME);
+    objects.push({ col:spawnAt, row, type, phase:Math.random()*Math.PI*2, dead:false, spawnT:performance.now() });
+    spawnCool = Math.max(1, 4-Math.floor(diff*3));
+  } else if (roll < 0.65) {
+    const row = Math.floor(Math.random()*LANES);
+    const gem = GEMS_DEF[Math.floor(Math.random()*3)];
+    if (gems[gem.id]<5)
+      objects.push({ col:spawnAt, row, type:'gem', gemId:gem.id, dead:false, animOffset: Math.random()*1000 });
+  }
+}
+
+// ── Collision ─────────────────────────────────────────────────
+function collide() {
+  // Object reaches player visually when dc == PLAYER_COL, i.e. ob.col == worldCol
+  for (const ob of objects) {
+    if (ob.dead) continue;
+    const obRow = ob.type===OB.MOVER ? ob.row+Math.sin(ob.phase)*1.5 : ob.row;
+    if (Math.abs(ob.col - worldCol) > 0.35) continue;
+    if (Math.round(obRow) !== lane) continue;
+    if (ob.type==='gem') {
+      ob.dead=true;
+      gems[ob.gemId]=Math.min(5,gems[ob.gemId]+1);
+      gemFlash = { id:ob.gemId, timer:800 };
+      pickingUp = true; pickupStep = 0; pickupT = performance.now(); pickupGemId = ob.gemId;
+      updateHUD();
+      if (gems.R>=5&&gems.G>=5&&gems.B>=5) { gameState='win'; setMsg('🎉 ALL GEMS! R to restart.'); }
+      return;
+    }
+    if (ob.type===OB.JUMP && jumping) continue;
+    crash(); return;
+  }
+}
+
+function crash() { gameState='dead'; speed=0; dying=true; deathStep=0; deathT=performance.now(); deathStartT=performance.now(); setMsg('💥 CRASH! Press any key to restart.'); }
+// Isometric tile: toIso(c,r) returns the TOP point of the diamond.
+// Diamond corners:
+//   top:    (cx,       cy)
+//   right:  (cx+TW/2,  cy+TH/2)
+//   bottom: (cx,       cy+TH)
+//   left:   (cx-TW/2,  cy+TH/2)
+// "Ground surface" = the diamond face itself (the tile top face)
+// Objects sit ON this surface, extruding upward (decreasing y)
+
+// Draw a proper isometric box of width TW, height H pixels above ground
+// Base = tile surface (4 corners of the diamond)
+function drawIsoBox(cx, cy, H, topColor, leftColor, rightColor, stroke) {
+  // Base corners (tile surface)
+  const bT = {x:cx,        y:cy};       // top
+  const bR = {x:cx+TW/2,   y:cy+TH/2}; // right
+  const bB = {x:cx,        y:cy+TH};    // bottom
+  const bL = {x:cx-TW/2,   y:cy+TH/2}; // left
+
+  // Top face corners (lifted by H)
+  const tT = {x:cx,        y:cy-H};
+  const tR = {x:cx+TW/2,   y:cy+TH/2-H};
+  const tB = {x:cx,        y:cy+TH-H};
+  const tL = {x:cx-TW/2,   y:cy+TH/2-H};
+
+  // Left face (tL→tB→bB→bL)
+  ctx.beginPath();
+  ctx.moveTo(tL.x,tL.y); ctx.lineTo(tB.x,tB.y);
+  ctx.lineTo(bB.x,bB.y); ctx.lineTo(bL.x,bL.y);
+  ctx.closePath();
+  ctx.fillStyle=leftColor; ctx.fill();
+  ctx.strokeStyle=stroke; ctx.lineWidth=1; ctx.stroke();
+
+  // Right face (tB→tR→bR→bB)
+  ctx.beginPath();
+  ctx.moveTo(tB.x,tB.y); ctx.lineTo(tR.x,tR.y);
+  ctx.lineTo(bR.x,bR.y); ctx.lineTo(bB.x,bB.y);
+  ctx.closePath();
+  ctx.fillStyle=rightColor; ctx.fill();
+  ctx.strokeStyle=stroke; ctx.lineWidth=1; ctx.stroke();
+
+  // Top face (tT→tR→tB→tL)
+  ctx.beginPath();
+  ctx.moveTo(tT.x,tT.y); ctx.lineTo(tR.x,tR.y);
+  ctx.lineTo(tB.x,tB.y); ctx.lineTo(tL.x,tL.y);
+  ctx.closePath();
+  ctx.fillStyle=topColor; ctx.fill();
+  ctx.strokeStyle=stroke; ctx.lineWidth=1; ctx.stroke();
+}
+
+// Wall slab — narrower than full tile width, centred on tile
+function drawWall(cx, cy, topColor, leftColor, rightColor, stroke, jumpable, label) {
+  const H  = jumpable ? 12 : 26; // height
+  const SW = jumpable ? 0.55 : 0.65; // width scale vs tile
+
+  const hw = TW/2 * SW, hh = TH/2 * SW;
+
+  // Base corners on tile surface
+  const bT = {x:cx,    y:cy+TH/2-hh};
+  const bR = {x:cx+hw, y:cy+TH/2};
+  const bB = {x:cx,    y:cy+TH/2+hh};
+  const bL = {x:cx-hw, y:cy+TH/2};
+
+  // Top corners (lifted)
+  const tT = {x:bT.x, y:bT.y-H};
+  const tR = {x:bR.x, y:bR.y-H};
+  const tB = {x:bB.x, y:bB.y-H};
+  const tL = {x:bL.x, y:bL.y-H};
+
+  // Left face
+  ctx.beginPath();
+  ctx.moveTo(tL.x,tL.y); ctx.lineTo(tB.x,tB.y);
+  ctx.lineTo(bB.x,bB.y); ctx.lineTo(bL.x,bL.y);
+  ctx.closePath();
+  ctx.fillStyle=leftColor; ctx.fill();
+  ctx.strokeStyle=stroke; ctx.lineWidth=1; ctx.stroke();
+
+  // Right face
+  ctx.beginPath();
+  ctx.moveTo(tB.x,tB.y); ctx.lineTo(tR.x,tR.y);
+  ctx.lineTo(bR.x,bR.y); ctx.lineTo(bB.x,bB.y);
+  ctx.closePath();
+  ctx.fillStyle=rightColor; ctx.fill();
+  ctx.strokeStyle=stroke; ctx.lineWidth=1; ctx.stroke();
+
+  // Top face
+  ctx.beginPath();
+  ctx.moveTo(tT.x,tT.y); ctx.lineTo(tR.x,tR.y);
+  ctx.lineTo(tB.x,tB.y); ctx.lineTo(tL.x,tL.y);
+  ctx.closePath();
+  ctx.fillStyle=topColor; ctx.fill();
+  ctx.strokeStyle=stroke; ctx.lineWidth=1; ctx.stroke();
+
+  // Label above
+  ctx.fillStyle=jumpable?'#ffe066':'#ff8888';
+  ctx.font='bold 7px monospace'; ctx.textAlign='center';
+  ctx.fillText(label, cx, cy+TH/2-H-5);
+}
+
+// Gem — small isometric diamond sitting on tile surface
+function drawGemOnGround(cx, cy, color, dark) {
+  const H=9, SW=0.28;
+  const hw=TW/2*SW, hh=TH/2*SW;
+
+  const bT={x:cx,    y:cy+TH/2-hh};
+  const bR={x:cx+hw, y:cy+TH/2};
+  const bB={x:cx,    y:cy+TH/2+hh};
+  const bL={x:cx-hw, y:cy+TH/2};
+  const tT={x:bT.x,y:bT.y-H};
+  const tR={x:bR.x,y:bR.y-H};
+  const tB={x:bB.x,y:bB.y-H};
+  const tL={x:bL.x,y:bL.y-H};
+
+  // Left
+  ctx.beginPath();
+  ctx.moveTo(tL.x,tL.y); ctx.lineTo(tB.x,tB.y); ctx.lineTo(bB.x,bB.y); ctx.lineTo(bL.x,bL.y);
+  ctx.closePath(); ctx.fillStyle=dark; ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,.25)'; ctx.lineWidth=.7; ctx.stroke();
+  // Right
+  ctx.beginPath();
+  ctx.moveTo(tB.x,tB.y); ctx.lineTo(tR.x,tR.y); ctx.lineTo(bR.x,bR.y); ctx.lineTo(bB.x,bB.y);
+  ctx.closePath(); ctx.fillStyle=dark; ctx.fill(); ctx.stroke();
+  // Top
+  ctx.beginPath();
+  ctx.moveTo(tT.x,tT.y); ctx.lineTo(tR.x,tR.y); ctx.lineTo(tB.x,tB.y); ctx.lineTo(tL.x,tL.y);
+  ctx.closePath(); ctx.fillStyle=color; ctx.fill(); ctx.stroke();
+  // Sparkle
+  ctx.fillStyle='rgba(255,255,255,.8)';
+  ctx.beginPath(); ctx.arc(tT.x-1,tT.y+1,1.2,0,Math.PI*2); ctx.fill();
+}
+
+function drawVRex(col,row,liftY) {
+  const p=toIso(col,row);
+  const sx=p.x-DRAW/2, sy=p.y+TH/2-DRAW+Y_OFFSET+liftY;
+  let frame=spriteFrame;
+  if (dying) {
+    if (deathSheet.complete && deathSheet.naturalWidth > 0) {
+      const dfw = deathSheet.naturalWidth / DEATH_FRAMES;
+      ctx.imageSmoothingEnabled=true;
+      ctx.drawImage(deathSheet, deathStep*dfw, 0, dfw, deathSheet.naturalHeight, sx, sy, DRAW, DRAW);
+      return;
+    }
+  }
+  if (jumping) frame=JUMP_SEQ[Math.min(jumpStep,JUMP_SEQ.length-1)];
+  else if (pickingUp) {
+    frame = PICKUP_SEQ[Math.min(pickupStep, PICKUP_SEQ.length-1)];
+  }
+  if (sheet.complete&&sheet.naturalWidth>0) {
+    ctx.imageSmoothingEnabled=true;
+    ctx.drawImage(sheet,frame*FRAME_W,0,FRAME_W,FRAME_H,sx,sy,DRAW,DRAW);
+  } else {
+    ctx.fillStyle='#5bdb7a'; ctx.fillRect(p.x-14,p.y-28,28,28);
+  }
+}
+
+// ── Pixel art space background ────────────────────────────────
+// Generate once into an offscreen canvas, redraw bg statically
+const bgCanvas = document.createElement('canvas');
+bgCanvas.width = W; bgCanvas.height = H;
+const bgCtx = bgCanvas.getContext('2d');
+
+(function generateSpace() {
+  // Deep space gradient
+  const grad = bgCtx.createLinearGradient(0, 200, 0, H + 200);
+  grad.addColorStop(0,   '#040d14');
+  grad.addColorStop(0.4, '#051820');
+  grad.addColorStop(0.75,'#062825');
+  grad.addColorStop(1,   '#07403a');
+  bgCtx.fillStyle = grad;
+  bgCtx.fillRect(0, 0, W, H);
+
+  // Nebula clouds — layered blobs
+  const nebulas = [
+    {x:W*0.1, y:H*0.15, r:120, c:'rgba(0,60,70,0.35)'},
+    {x:W*0.85,y:H*0.08, r:160, c:'rgba(0,80,90,0.3)'},
+    {x:W*0.6, y:H*0.55, r:100, c:'rgba(0,50,60,0.25)'},
+    {x:W*0.2, y:H*0.7,  r:180, c:'rgba(0,70,80,0.2)'},
+    {x:W*0.75,y:H*0.8,  r:130, c:'rgba(5,90,85,0.2)'},
+  ];
+  nebulas.forEach(n => {
+    const g = bgCtx.createRadialGradient(n.x,n.y,0,n.x,n.y,n.r);
+    g.addColorStop(0, n.c);
+    g.addColorStop(1, 'transparent');
+    bgCtx.fillStyle = g;
+    bgCtx.fillRect(0,0,W,H);
+  });
+
+  // Pixel stars — seeded pseudo-random
+  function rng(s) { s=Math.sin(s)*43758.5453123; return s-Math.floor(s); }
+  for (let i=0; i<320; i++) {
+    const x = Math.floor(rng(i*3+1)*W);
+    const y = Math.floor(rng(i*3+2)*H);
+    const sz = rng(i*3+3) < 0.05 ? 2 : 1;
+    const bright = 0.3 + rng(i*7)*0.7;
+    const teal = rng(i*11) < 0.4;
+    bgCtx.fillStyle = teal
+      ? `rgba(0,230,210,${bright*0.8})`
+      : `rgba(200,240,240,${bright})`;
+    bgCtx.fillRect(x, y, sz, sz);
+  }
+
+  // Cross sparkles (+) on some bright stars
+  const sparkles = [
+    {x:W*0.15,y:H*0.3}, {x:W*0.6,y:H*0.12}, {x:W*0.82,y:H*0.45},
+    {x:W*0.35,y:H*0.65},{x:W*0.5,y:H*0.5},  {x:W*0.9,y:H*0.72},
+    {x:W*0.25,y:H*0.88},{x:W*0.7,y:H*0.82},
+  ];
+  sparkles.forEach(s => {
+    bgCtx.fillStyle='rgba(0,220,200,0.7)';
+    bgCtx.fillRect(s.x,   s.y-3, 1, 7);
+    bgCtx.fillRect(s.x-3, s.y,   7, 1);
+  });
+
+})();
+
+function drawSpace(ts) {
+  ctx.drawImage(bgCanvas, 0, 0);
+  // Subtle slow twinkle — redraw a few sparkles with varying alpha
+  const sparkles = [
+    {x:W*0.15,y:H*0.3}, {x:W*0.6,y:H*0.12}, {x:W*0.82,y:H*0.45},
+    {x:W*0.35,y:H*0.65},{x:W*0.5,y:H*0.5},  {x:W*0.9,y:H*0.72},
+    {x:W*0.25,y:H*0.88},{x:W*0.7,y:H*0.82},
+  ];
+  sparkles.forEach((s,i) => {
+    const a = 0.3 + 0.5*Math.abs(Math.sin(ts/1200 + i*1.3));
+    ctx.fillStyle=`rgba(0,220,200,${a})`;
+    ctx.fillRect(s.x,   s.y-3, 1, 7);
+    ctx.fillRect(s.x-3, s.y,   7, 1);
+  });
+}
+
+// ── Main loop ─────────────────────────────────────────────────
+let lastT=0;
+init();
+
+function loop(ts) {
+  const dt=Math.min(ts-lastT,50); lastT=ts;
+
+  if (gameState==='playing') {
+    speed=Math.min(MAX_SPEED, speed<BASE_SPEED ? BASE_SPEED : speed+ACCEL*dt/1000);
+    const boosting = keys['ArrowUp'];
+    if (boosting) {
+      boostHeld = Math.min(BOOST_RAMP_MS, boostHeld + dt);
+    } else {
+      boostHeld = 0; // instant reset on release
+    }
+    const boostMult = 1 + (BOOST_MAX_MULT - 1) * (boostHeld / BOOST_RAMP_MS);
+    const effectiveSpeed = boosting ? Math.min(MAX_SPEED, speed * boostMult) : speed;
+    const scroll = effectiveSpeed * dt/1000;
+    worldCol+=scroll; dist+=scroll;
+
+    // Show FWD frame while boosting
+    if (boosting && !jumping && moveCool<=0) spriteFrame = FR.fwd;
+
+    laneAnim+=(lane-laneAnim)*Math.min(1,dt/80);
+    if (moveCool>0) { moveCool-=dt; if(moveCool<=0&&!jumping&&!keys['ArrowUp']) spriteFrame=idleFrame; }
+    if (!jumping&&moveCool<=0&&!keys['ArrowUp']) {
+      if (ts-lastIdleT>333) { idleFrame=(idleFrame+1)%2; spriteFrame=idleFrame; lastIdleT=ts; }
+    }
+    if (jumping) {
+      if (ts-jumpT>=JUMP_DUR[jumpStep]) {
+        jumpT=ts; jumpStep++;
+        if (jumpStep>=JUMP_SEQ.length) { jumping=false; jumpStep=0; jumpLiftY=0; spriteFrame=idleFrame; }
+      }
+      const peak=jumpStep<=2?jumpStep/2:(4-jumpStep)/2;
+      jumpLiftY=-peak*22;
+    }
+    if (pickingUp) {
+      if (ts-pickupT >= 1000/PICKUP_FPS) {
+        pickupT=ts; pickupStep++;
+        if (pickupStep>=PICKUP_SEQ.length) { pickingUp=false; pickupStep=0; spriteFrame=idleFrame; }
+      }
+    }
+    for (const ob of objects) { if(!ob.dead&&ob.type===OB.MOVER) ob.phase+=dt/1000*1.5; }
+    // Cull objects that scrolled past player (col < player world col)
+    objects=objects.filter(o=>o.col>worldCol+PLAYER_COL-VBACK-2);
+    spawn(); collide();
+    if (gemFlash) { gemFlash.timer -= dt; if (gemFlash.timer<=0) gemFlash=null; }
+    updateHUD();
+  }
+
+  // Death animation tick — runs regardless of gameState
+  if (dying) {
+    if (ts - deathT >= 1000/DEATH_FPS) {
+      deathT = ts; deathStep++;
+      if (deathStep >= DEATH_FRAMES) { dying = false; } // hide after animation ends
+    }
+  }
+
+  // ── Draw ──────────────────────────────────────────────────────
+  ctx.clearRect(0,0,W,H);
+
+  // ── Pixel art space background ────────────────────────────────
+  // Seeded once, drawn every frame (static stars + nebula layers)
+  drawSpace(ts);
+
+  // frac: sub-tile offset for smooth scrolling
+  const frac = worldCol % 1;
+
+  // Grid colour keyed to world position — each column shows colour of its own distance
+  // worldCol units ≈ metres (same as dist)
+  function colDist(sc) {
+    // world distance of this column strip
+    return worldCol + sc;
+  }
+  function gcForDist(d) {
+    if (d >= 200) return '#1FF5D5';
+    if (d >= 150) return '#FF1582';
+    if (d >= 75)  return '#683D9E';
+    return '#018281';
+  }
+  function gfForDist(d) {
+    if (d >= 200) return '#051c1c';
+    if (d >= 150) return '#1a0510';
+    if (d >= 75)  return '#100818';
+    return '#051c1c';
+  }
+  function sfForDist(d) {
+    if (d >= 200) return '#083d3a';
+    if (d >= 150) return '#3d0520';
+    if (d >= 75)  return '#1a0f2e';
+    return '#013d3d';
+  }
+
+  const SLAB_H = 10;
+  const frontRow = LANES - 1;
+  ctx.globalAlpha = 1;
+  for (let sc=-VBACK; sc<VCOLS; sc++) {
+    const drawCol = PLAYER_COL + sc - frac;
+    const alpha = Math.min(1, Math.min(
+      sc < -(VBACK-FADE) ? (sc+VBACK)/FADE : 1,
+      sc > VCOLS-FADE ? (VCOLS-sc)/FADE : 1
+    ));
+    if (alpha<=0) continue;
+    ctx.globalAlpha = alpha;
+    const d = colDist(sc);
+    const gc = gcForDist(d), sf = sfForDist(d);
+    const p = toIso(drawCol, frontRow);
+    const bL = {x: p.x - TW/2, y: p.y + TH/2};
+    const bB = {x: p.x,        y: p.y + TH};
+    ctx.beginPath();
+    ctx.moveTo(bL.x, bL.y); ctx.lineTo(bB.x, bB.y);
+    ctx.lineTo(bB.x, bB.y + SLAB_H); ctx.lineTo(bL.x, bL.y + SLAB_H);
+    ctx.closePath();
+    ctx.fillStyle = sf; ctx.fill();
+    ctx.strokeStyle = gc; ctx.lineWidth = 0.5; ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+
+  // Draw tiles: sc from -VBACK (behind player) to +VCOLS (ahead)
+  for (let sc=-VBACK; sc<VCOLS+1; sc++) {
+    const drawCol = PLAYER_COL + sc - frac;
+    const wc = Math.floor(worldCol) + sc;
+    const alpha = Math.min(1, Math.min(
+      sc < -(VBACK-FADE) ? (sc+VBACK)/FADE : 1,
+      sc > VCOLS-FADE ? (VCOLS-sc)/FADE : 1
+    ));
+    if (alpha<=0) continue;
+    ctx.globalAlpha = alpha;
+    const d = colDist(sc);
+    const gc = gcForDist(d), gf = gfForDist(d);
+
+    // Opaque floor fill then grid lines
+    for (let row=0; row<LANES; row++) {
+      const p=toIso(drawCol,row);
+      ctx.beginPath();
+      ctx.moveTo(p.x,p.y); ctx.lineTo(p.x+TW/2,p.y+TH/2);
+      ctx.lineTo(p.x,p.y+TH); ctx.lineTo(p.x-TW/2,p.y+TH/2);
+      ctx.closePath();
+      ctx.fillStyle=gf; ctx.fill();
+      ctx.strokeStyle=gc; ctx.lineWidth=.6; ctx.stroke();
+    }
+
+    // Player lane highlight
+    if (sc===0) {
+      const pp = toIso(drawCol, laneAnim);
+      ctx.beginPath();
+      ctx.moveTo(pp.x,pp.y); ctx.lineTo(pp.x+TW/2,pp.y+TH/2);
+      ctx.lineTo(pp.x,pp.y+TH); ctx.lineTo(pp.x-TW/2,pp.y+TH/2);
+      ctx.closePath();
+      ctx.fillStyle='rgba(53,140,152,.22)'; ctx.fill();
+      ctx.strokeStyle=gc; ctx.lineWidth=1.2; ctx.stroke();
+    }
+
+    ctx.globalAlpha=1;
+  }
+
+  // ── Objects + player, depth sorted ────────────────────────────
+  const list=[];
+  const deathDuration = DEATH_FRAMES * (1000 / DEATH_FPS);
+  const deathProgress = dying ? Math.min(1, (ts - deathStartT) / deathDuration) : 0;
+  const deathOffset = deathProgress; // 0 → 1 tile FWD over animation duration
+  list.push({ dc:PLAYER_COL - 0.6 + deathOffset, dr:laneAnim, isPlayer:true });
+
+  for (const ob of objects) {
+    if (ob.dead) continue;
+    const obRow=ob.type===OB.MOVER ? ob.row+Math.sin(ob.phase)*1.5 : ob.row;
+    const dc = PLAYER_COL + (ob.col - Math.floor(worldCol)) - frac;
+    if (dc<PLAYER_COL-VBACK-1||dc>PLAYER_COL+VCOLS+2) continue;
+    const sc=dc-PLAYER_COL+frac;
+    const alpha=Math.min(1,Math.min(
+      sc < -(VBACK-FADE) ? (sc+VBACK)/FADE : 1,
+      sc > VCOLS-FADE ? (VCOLS-sc)/FADE : 1
+    ));
+    if (alpha<=0.05) continue;
+    list.push({ dc, dr:obRow, ob, alpha });
+  }
+
+  // Painter order: LOWER col+row = higher on screen = further back = draw first
+  list.sort((a,b)=>(a.dc+a.dr)-(b.dc+b.dr));
+
+  for (const item of list) {
+    if (item.isPlayer) { if (gameState!=='dead'||dying) drawVRex(item.dc,item.dr,jumpLiftY); continue; }
+    const {ob,dc,dr,alpha}=item;
+    const p=toIso(dc,dr);
+    const cx=p.x, cy=p.y;
+    ctx.globalAlpha=alpha;
+    if (ob.type==='gem') {
+      const gd=GEMS_DEF.find(g=>g.id===ob.gemId);
+      const dy_base = cy + TH/2 + GEM_Y_OFFSET;
+
+      if (ob.gemId === 'G') {
+        if (coffeeSheet.complete && coffeeSheet.naturalWidth > 0) {
+          const frameW = coffeeSheet.naturalWidth / COFFEE_FRAMES;
+          const frameH = coffeeSheet.naturalHeight;
+          const animMs  = COFFEE_FRAMES * (1000 / COFFEE_FPS); // full anim duration
+          const holdMs  = 2000;
+          const cycle   = (ts + ob.animOffset) % (animMs + holdMs);
+          const frame   = cycle < animMs ? Math.min(COFFEE_FRAMES-1, Math.floor(cycle / (1000/COFFEE_FPS))) : COFFEE_FRAMES-1;
+          const drawW = TW * 0.9, drawH = drawW * (frameH / frameW);
+          ctx.drawImage(coffeeSheet, frame * frameW, 0, frameW, frameH, cx - drawW/2, dy_base - drawH, drawW, drawH);
+        } else { drawGemOnGround(cx, cy, gd.color, gd.dark); }
+      } else if (ob.gemId === 'B') {
+        if (redbullSheet.complete && redbullSheet.naturalWidth > 0) {
+          const frameW = redbullSheet.naturalWidth / REDBULL_FRAMES;
+          const frameH = redbullSheet.naturalHeight;
+          const animMs  = REDBULL_FRAMES * (1000 / REDBULL_FPS);
+          const holdMs  = 2000;
+          const cycle   = (ts + ob.animOffset) % (animMs + holdMs);
+          const frame   = cycle < animMs ? Math.min(REDBULL_FRAMES-1, Math.floor(cycle / (1000/REDBULL_FPS))) : REDBULL_FRAMES-1;
+          const drawW = TW * 0.9, drawH = drawW * (frameH / frameW);
+          ctx.drawImage(redbullSheet, frame * frameW, 0, frameW, frameH, cx - drawW/2, dy_base - drawH, drawW, drawH);
+        } else { drawGemOnGround(cx, cy, gd.color, gd.dark); }
+      } else {
+        // Beer — animated with hold
+        if (beerSheet.complete && beerSheet.naturalWidth > 0) {
+          const frameW = beerSheet.naturalWidth / BEER_FRAMES;
+          const frameH = beerSheet.naturalHeight;
+          const animMs = BEER_FRAMES * (1000 / BEER_FPS);
+          const holdMs = 2000;
+          const cycle  = (ts + ob.animOffset) % (animMs + holdMs);
+          const frame  = cycle < animMs ? Math.min(BEER_FRAMES-1, Math.floor(cycle / (1000/BEER_FPS))) : BEER_FRAMES-1;
+          const drawW  = TW * 0.9, drawH = drawW * (frameH / frameW);
+          ctx.drawImage(beerSheet, frame * frameW, 0, frameW, frameH, cx - drawW/2, dy_base - drawH, drawW, drawH);
+        } else { drawGemOnGround(cx, cy, gd.color, gd.dark); }
+      }
+    } else if (ob.type===OB.JUMP) {
+      if (errorSheet.complete && errorSheet.naturalWidth > 0) {
+        const frameW = errorSheet.naturalWidth / ERROR_FRAMES;
+        const frameH = errorSheet.naturalHeight;
+        const frame = Math.floor(ts / (1000 / ERROR_FPS)) % ERROR_FRAMES;
+        const drawW = TW * OB_SIZE;
+        const drawH = drawW * (frameH / frameW);
+        ctx.drawImage(errorSheet, frame * frameW, 0, frameW, frameH,
+          cx - drawW/2, cy + TH/2 - drawH + OB_Y_OFFSET, drawW, drawH);
+      } else {
+        // Fallback hole
+        ctx.beginPath();
+        ctx.moveTo(cx,cy); ctx.lineTo(cx+TW/2,cy+TH/2);
+        ctx.lineTo(cx,cy+TH); ctx.lineTo(cx-TW/2,cy+TH/2);
+        ctx.closePath();
+        ctx.fillStyle='#000810'; ctx.fill();
+        ctx.strokeStyle='rgba(1,130,129,0.9)'; ctx.lineWidth=1.5; ctx.stroke();
+      }
+    } else if (ob.type===OB.BLOCK) {
+      if (obstacleSheet.complete && obstacleSheet.naturalWidth > 0) {
+        const frameW = obstacleSheet.naturalWidth / OB_FRAMES;
+        const frameH = obstacleSheet.naturalHeight;
+        const frame  = OB_FRAMES - 1 - Math.min(ob.row, OB_FRAMES - 1);
+        const drawW  = TW * OB_SIZE;
+        const drawH  = drawW * (frameH / frameW);
+        ctx.drawImage(obstacleSheet, frame * frameW, 0, frameW, frameH,
+          cx - drawW/2, cy + TH/2 - drawH + OB_Y_OFFSET, drawW, drawH);
+      } else {
+        drawWall(cx, cy, '#dd2222','#991111','#661111','rgba(255,80,80,.9)', false, '!!');
+      }
+    } else if (ob.type===OB.EMAIL) {
+      if (emailSheet.complete && emailSheet.naturalWidth > 0) {
+        const frameW = emailSheet.naturalWidth / EMAIL_FRAMES;
+        const frameH = emailSheet.naturalHeight;
+        const midDc = PLAYER_COL + VCOLS * 0.5;
+        if (!ob.animStartT && dc <= midDc) ob.animStartT = ts;
+        const elapsed = ob.animStartT ? ts - ob.animStartT : 0;
+        const fwdFrame = Math.min(EMAIL_FRAMES - 1, Math.floor(elapsed / (1000 / EMAIL_FPS)));
+        // Reverse when 4+ tiles behind player
+        const reversing = dc < PLAYER_COL - 2;
+        if (reversing && !ob.revStartT) ob.revStartT = ts;
+        if (!reversing) ob.revStartT = null;
+        const revElapsed = ob.revStartT ? ts - ob.revStartT : 0;
+        const revFrame = Math.max(0, fwdFrame - Math.floor(revElapsed / (1000 / EMAIL_FPS)));
+        const frame = reversing ? revFrame : fwdFrame;
+        const drawW = TW * OB_SIZE;
+        const drawH = drawW * (frameH / frameW);
+        ctx.drawImage(emailSheet, frame * frameW, 0, frameW, frameH,
+          cx - drawW/2, cy + TH/2 - drawH + OB_Y_OFFSET, drawW, drawH);
+      } else {
+        drawWall(cx, cy, '#dd2222','#991111','#661111','rgba(255,80,80,.9)', false, '!!');
+      }
+    } else if (ob.type===OB.TV) {
+      if (tvSheet.complete && tvSheet.naturalWidth > 0) {
+        const frameW = tvSheet.naturalWidth / TV_FRAMES;
+        const frameH = tvSheet.naturalHeight;
+        const midDc = PLAYER_COL + VCOLS * 0.5;
+        if (!ob.animStartT && dc <= midDc) ob.animStartT = ts;
+        const elapsed = ob.animStartT ? ts - ob.animStartT : 0;
+        const fwdFrame = Math.min(TV_FRAMES - 1, Math.floor(elapsed / (1000 / TV_FPS)));
+        const reversing = dc < PLAYER_COL - 2;
+        if (reversing && !ob.revStartT) ob.revStartT = ts;
+        if (!reversing) ob.revStartT = null;
+        const revElapsed = ob.revStartT ? ts - ob.revStartT : 0;
+        const revFrame = Math.max(0, fwdFrame - Math.floor(revElapsed / (1000 / TV_FPS)));
+        const frame = reversing ? revFrame : fwdFrame;
+        const drawW = TW * OB_SIZE;
+        const drawH = drawW * (frameH / frameW);
+        ctx.drawImage(tvSheet, frame * frameW, 0, frameW, frameH,
+          cx - drawW/2, cy + TH/2 - drawH + OB_Y_OFFSET, drawW, drawH);
+      } else {
+        drawWall(cx, cy, '#dd2222','#991111','#661111','rgba(255,80,80,.9)', false, '!!');
+      }
+    } else if (ob.type===OB.GAME) {
+      if (gameSheet.complete && gameSheet.naturalWidth > 0) {
+        const frameW = gameSheet.naturalWidth / GAME_FRAMES;
+        const frameH = gameSheet.naturalHeight;
+        const midDc = PLAYER_COL + VCOLS * 0.5;
+        if (!ob.animStartT && dc <= midDc) ob.animStartT = ts;
+        const elapsed = ob.animStartT ? ts - ob.animStartT : 0;
+        const fwdFrame = Math.min(GAME_FRAMES - 1, Math.floor(elapsed / (1000 / GAME_FPS)));
+        const reversing = dc < PLAYER_COL - 2;
+        if (reversing && !ob.revStartT) ob.revStartT = ts;
+        if (!reversing) ob.revStartT = null;
+        const revElapsed = ob.revStartT ? ts - ob.revStartT : 0;
+        const revFrame = Math.max(0, fwdFrame - Math.floor(revElapsed / (1000 / GAME_FPS)));
+        const frame = reversing ? revFrame : fwdFrame;
+        const drawW = TW * OB_SIZE;
+        const drawH = drawW * (frameH / frameW);
+        ctx.drawImage(gameSheet, frame * frameW, 0, frameW, frameH,
+          cx - drawW/2, cy + TH/2 - drawH + OB_Y_OFFSET, drawW, drawH);
+      } else {
+        drawWall(cx, cy, '#dd2222','#991111','#661111','rgba(255,80,80,.9)', false, '!!');
+      }
+    } else if (ob.type===OB.MOVER) {
+      if (fireSheet.complete && fireSheet.naturalWidth > 0) {
+        const frameW = fireSheet.naturalWidth / FIRE_FRAMES; // 128/9 ≈ 14.2 — but sheet is 9*128=1152 wide
+        const frameH = fireSheet.naturalHeight; // 128
+        const frame = Math.floor(ts / (1000 / FIRE_FPS)) % FIRE_FRAMES;
+        const drawW = TW * OB_SIZE;
+        const drawH = drawW * (frameH / frameW);
+        ctx.drawImage(fireSheet, frame * frameW, 0, frameW, frameH,
+          cx - drawW/2, cy + TH/2 - drawH + OB_Y_OFFSET, drawW, drawH);
+      } else {
+        drawWall(cx, cy, '#ee8800','#aa5500','#774400','rgba(255,160,0,.9)', false, '🚧');
+      }
+    }
+    ctx.globalAlpha=1;
+  }
+
+  // Speed bar
+  if (gameState==='playing') {
+    const bx=W-136,by=16,bw=120,bh=6,pct=speed/MAX_SPEED;
+    ctx.fillStyle='rgba(0,0,0,.4)'; ctx.fillRect(bx,by,bw,bh);
+    ctx.fillStyle=pct<.5?'#5bdb7a':pct<.8?'#ffaa00':'#ff4444'; ctx.fillRect(bx,by,bw*pct,bh);
+    ctx.strokeStyle='rgba(91,219,122,.3)'; ctx.lineWidth=1; ctx.strokeRect(bx,by,bw,bh);
+    ctx.fillStyle='#5bdb7a'; ctx.font='8px monospace'; ctx.textAlign='right'; ctx.fillText('SPEED',bx-4,by+6);
+  }
+  // Gem counters — bottom center, icon + 5-cell progress bar
+  const gemDefs = [ { id:'R' }, { id:'G' }, { id:'B' } ];
+  const iconSize = 56;
+  const barW = 56, barH = 6, cellGap = 3, cells = 5;
+  const cellW = (barW - cellGap * (cells-1)) / cells;
+  const groupW = iconSize + 10 + barW;
+  const groupGap = 20;
+  const totalW = groupW * 3 + groupGap * 2;
+  let gx = W/2 - totalW/2;
+  const gyIcon = H - 12 - iconSize;
+  const gyBar  = H - 10;
+
+  gemDefs.forEach(({ id }) => {
+    const isFlash = gemFlash && gemFlash.id === id;
+    const img = gemIcons[id];
+
+    // Icon
+    if (img.complete && img.naturalWidth > 0) {
+      ctx.globalAlpha = isFlash ? 1 : 0.9;
+      ctx.drawImage(img, gx, gyIcon, iconSize, iconSize);
+    }
+
+    // 5-cell progress bar
+    const barX = gx + iconSize + 10;
+    const barY = gyIcon + iconSize/2 - barH/2;
+    for (let c = 0; c < cells; c++) {
+      const cx = barX + c * (cellW + cellGap);
+      const filled = c < gems[id];
+      if (isFlash && filled) {
+        ctx.shadowColor = '#018281'; ctx.shadowBlur = 8;
+      } else {
+        ctx.shadowBlur = 0;
+      }
+      ctx.fillStyle = filled ? '#018281' : 'rgba(1,130,129,0.18)';
+      ctx.fillRect(cx, barY, cellW, barH);
+      ctx.strokeStyle = '#018281';
+      ctx.lineWidth = 0.8;
+      ctx.strokeRect(cx, barY, cellW, barH);
+    }
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 1;
+    gx += groupW + groupGap;
+  });
+
+  // Gem pickup floating icon above V-Rex
+  if (gemFlash && gameState==='playing') {
+    const p = toIso(PLAYER_COL, laneAnim);
+    const fadeT = gemFlash.timer / 800;
+    const floatY = (1-fadeT) * 30;
+    const iconSize = 28; // 50% of HUD icons (56px)
+    const img = gemIcons[gemFlash.id];
+    const baseX = p.x;
+    const baseY = p.y + TH/2 - 70 - floatY;
+    ctx.globalAlpha = Math.min(1, fadeT * 2);
+    // + sign
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 16px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('+', baseX - iconSize/2 - 6, baseY + iconSize * 0.7);
+    // icon
+    if (img && img.complete && img.naturalWidth > 0) {
+      ctx.drawImage(img, baseX - iconSize/2, baseY, iconSize, iconSize);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  if (gameState==='paused') {
+    ctx.fillStyle='rgba(91,219,122,.9)'; ctx.font='bold 13px monospace'; ctx.textAlign='left';
+    ctx.fillText('⏸ PAUSED — P TO RESUME', 16, H-16);
+  }
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+
+// ── Touch controls ────────────────────────────────────────────
+function touchStart(action) {
+  if (gameState !== 'playing') { init(); gameState='playing'; setMsg(''); return; }
+  if (action === 'left')  tryLane(+1);
+  if (action === 'right') tryLane(-1);
+  if (action === 'jump')  tryJump();
+  if (action === 'boost') keys['ArrowUp'] = true;
+}
+function touchEnd(action) {
+  if (action === 'boost') keys['ArrowUp'] = false;
+}
+function bindBtn(id, action) {
+  const el = document.getElementById(id);
+  el.addEventListener('touchstart',  e => { e.preventDefault(); el.classList.add('pressed');    touchStart(action); }, { passive:false });
+  el.addEventListener('touchend',    e => { e.preventDefault(); el.classList.remove('pressed'); touchEnd(action);   }, { passive:false });
+  el.addEventListener('touchcancel', e => { el.classList.remove('pressed'); touchEnd(action); });
+  el.addEventListener('mousedown',   e => { el.classList.add('pressed');    touchStart(action); });
+  el.addEventListener('mouseup',     e => { el.classList.remove('pressed'); touchEnd(action);   });
+}
+bindBtn('btnLeft',  'left');
+bindBtn('btnRight', 'right');
+bindBtn('btnBoost', 'boost');
+bindBtn('jumpBtn',  'jump');
+</script>
+</body>
+</html>
